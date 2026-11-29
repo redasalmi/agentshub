@@ -93,11 +93,7 @@ impl Workspace {
                 .update(cx, |runtime, cx| runtime.set_colors(colors, cx));
         });
 
-        // Nothing has the keyboard once what had it is gone, such as the
-        // terminal of a chat closed from a dialog, which hands the focus back
-        // to that terminal as it goes. The shortcuts would stop working, so
-        // the shown chat, or the workspace, takes it.
-        let focus_lost = cx.on_focus_lost(window, |this, window, cx| this.focus_chat(window, cx));
+        let focus_lost = Self::keep_focus(window, cx);
 
         let settings_view = {
             let this = cx.entity().downgrade();
@@ -135,5 +131,20 @@ impl Workspace {
         this.set_focused(window.is_window_active(), cx);
         this.layout.refresh(cx);
         this
+    }
+
+    /// Nothing has the keyboard once what had it is gone, such as the
+    /// terminal of a chat closed from a dialog, which hands the focus back to
+    /// that terminal as it goes. The shortcuts would stop working, so the
+    /// shown chat, or the workspace, takes it. The listener goes with its
+    /// window, so a window reopened from the tray needs its own.
+    fn keep_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.on_focus_lost(window, |this, window, cx| this.focus_chat(window, cx))
+    }
+
+    /// Follows the focus in `window`, which the workspace was reopened in.
+    pub(crate) fn reopened_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._focus_lost = Self::keep_focus(window, cx);
+        self.focus_chat(window, cx);
     }
 }

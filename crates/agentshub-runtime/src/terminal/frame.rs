@@ -60,6 +60,9 @@ impl Run {
 pub struct Cursor {
     pub col: u16,
     pub row: u16,
+    /// Whether it's drawn. A CLI can hide it and still move it to where it
+    /// takes text, where input methods compose.
+    pub visible: bool,
     pub style: CursorVisualStyle,
     pub color: RgbColor,
 }
@@ -126,13 +129,14 @@ pub(super) fn build_frame<'alloc>(
     let colors = snapshot.colors()?;
 
     let cursor = match snapshot.cursor_viewport()? {
-        Some(position) if snapshot.cursor_visible()? => Some(Cursor {
+        Some(position) => Some(Cursor {
             col: position.x,
             row: position.y,
+            visible: snapshot.cursor_visible()?,
             style: snapshot.cursor_visual_style()?,
             color: colors.cursor.unwrap_or(colors.foreground),
         }),
-        _ => None,
+        None => None,
     };
 
     let mut frame_rows = Vec::new();

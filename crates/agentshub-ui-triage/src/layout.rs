@@ -362,6 +362,11 @@ impl LayoutView for TriageLayout {
             .update(cx, |list, cx| list.select_project(project, cx));
     }
 
+    fn show_project(&self, project: i64, cx: &mut App) {
+        self.list
+            .update(cx, |list, cx| list.set_filter(Some(project), cx));
+    }
+
     fn select_project_at(&self, index: usize, cx: &mut App) {
         self.list.update(cx, |list, cx| list.filter_at(index, cx));
     }

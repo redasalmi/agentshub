@@ -327,7 +327,7 @@ impl Workspace {
                 if archived {
                     self.change(Change::RestoreProject(id), cx);
                 }
-                self.layout.select_project(id, cx)
+                self.layout.show_project(id, cx)
             }
             // Sent from where the keys would have sent it: closing the search
             // gave the focus back to where it was, as the shell, unless it was

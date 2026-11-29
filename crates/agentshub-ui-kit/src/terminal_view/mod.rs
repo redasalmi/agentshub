@@ -27,6 +27,8 @@ use input::{key_input, key_mods, mouse_button, shell_escape};
 use paint::{cell_size, paint_frame, paint_marked_text, thumb_bounds};
 
 const CONTEXT: &str = "Terminal";
+/// A project shell's terminal, whose programs use the function keys.
+const SHELL_CONTEXT: &str = "Terminal Shell";
 const SCROLLBAR_WIDTH: Pixels = px(6.);
 const MIN_THUMB_HEIGHT: Pixels = px(24.);
 
@@ -72,6 +74,7 @@ pub struct TerminalView {
     /// Text being composed in an input method, shown at the cursor until it
     /// is committed.
     marked_text: Option<String>,
+    context: &'static str,
     _observe_terminal: Subscription,
 }
 
@@ -87,7 +90,16 @@ impl TerminalView {
             pressed: Vec::new(),
             thumb_grab: None,
             marked_text: None,
+            context: CONTEXT,
             _observe_terminal: observe_terminal,
+        }
+    }
+
+    /// The view of a project shell's terminal.
+    pub fn shell(terminal: Entity<Terminal>, cx: &mut Context<Self>) -> Self {
+        Self {
+            context: SHELL_CONTEXT,
+            ..Self::new(terminal, cx)
         }
     }
 
@@ -427,7 +439,7 @@ impl Render for TerminalView {
 
         div()
             .id("terminal")
-            .key_context(CONTEXT)
+            .key_context(self.context)
             .track_focus(&self.focus_handle)
             .size_full()
             .relative()
@@ -446,13 +458,16 @@ impl Render for TerminalView {
                 canvas(
                     move |grid_bounds, window, cx| {
                         let cell = cell_size(window, cx);
-                        terminal.update(cx, |terminal, _| {
-                            terminal.resize(GridSize {
-                                cols: (grid_bounds.size.width / cell.width).max(1.) as u16,
-                                rows: (grid_bounds.size.height / cell.height).max(1.) as u16,
-                                cell_width: cell.width.into(),
-                                cell_height: cell.height.into(),
-                            })
+                        terminal.update(cx, |terminal, cx| {
+                            terminal.resize(
+                                GridSize {
+                                    cols: (grid_bounds.size.width / cell.width).max(1.) as u16,
+                                    rows: (grid_bounds.size.height / cell.height).max(1.) as u16,
+                                    cell_width: cell.width.into(),
+                                    cell_height: cell.height.into(),
+                                },
+                                cx,
+                            )
                         });
                         bounds.set(grid_bounds);
                         cell

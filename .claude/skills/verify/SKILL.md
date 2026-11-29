@@ -85,8 +85,16 @@ started or stopped, opens chats with Alt+1 and the search and types to them,
 pins a chat from its card's menu, archives it with Ctrl+Shift+A and takes it
 back with Undo, kills an agent, checks Alt+1 finds its card under Needs you
 and restarts it from the notice under the header, checking it resumed its
-session, then quits and relaunches into
+session, kills it again and closes it from its card's menu, picks a project
+in the search, which lists only its chats, then quits and relaunches into
 Triage.
+
+`scenarios/terminal.sh`: starts two Claude chats, narrows the window and
+checks the chat out of sight takes the shown one's width (the fake CLI logs
+its width); in the project shell, checks F2 reaches the program, OSC 52
+puts text on the clipboard (pasted back with Ctrl+Shift+V), the wheel sends
+arrow keys on the alternate screen, and a middle click pastes the primary
+selection; then checks F2 still renames from the chat's terminal.
 
 `scenarios/layout.sh`: with a Claude chat running in Classic, picks Triage in
 the settings and chooses Later, checks the saved layout, that the window is
@@ -126,7 +134,8 @@ shortcuts to clicks, since coordinates move with the layout.
 The fake CLI (`scripts/fake-cli`) reports its session the way the real one
 does (Claude through the `--settings` SessionStart hook, pi through
 `--extension`, Codex not at all), honours `--resume`, `resume` and
-`--session`, and echoes each line back, writing it to its transcript. Given
+`--session`, logs its terminal's width as `size` when it starts and each
+time it changes, and echoes each line back, writing it to its transcript. Given
 `AHV_SCREEN`, a file, it prints that file first, as a CLI's screen, and logs `screen`.
 It keeps transcripts in its config folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
 `PI_CODING_AGENT_DIR` or the default), laid out as each CLI does: Claude's

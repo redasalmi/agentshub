@@ -28,24 +28,41 @@ fn row_text(frame: &Frame) -> String {
     frame.rows[0].iter().map(|run| run.text.as_str()).collect()
 }
 
+/// `seconds` since the Unix epoch.
+fn at(seconds: f64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs_f64(seconds)
+}
+
 #[test]
 fn keeps_a_draft_until_its_prompt_is_in_the_transcript() {
-    assert!(Input::Untouched.sent(|| None));
-    assert!(Input::Untouched.key(true, true, 10).sent(|| None));
+    assert!(Input::Untouched.sent(|| None, None));
+    assert!(
+        Input::Untouched
+            .key(true, true, at(10.))
+            .sent(|| None, None)
+    );
     // Keys that type nothing can bring text back, like Up and Ctrl+Y.
-    assert!(!Input::Untouched.key(false, true, 10).sent(|| Some(10)));
+    assert!(
+        !Input::Untouched
+            .key(false, true, at(10.))
+            .sent(|| Some(10), None)
+    );
     // Entered while the CLI works, a prompt queued before it can reach
     // the transcript later.
-    assert_eq!(Input::Draft.key(true, false, 12), Input::Draft);
-    let entered = Input::Draft.key(true, true, 12);
-    assert!(entered.sent(|| Some(12)));
+    assert_eq!(Input::Draft.key(true, false, at(12.)), Input::Draft);
+    let entered = Input::Draft.key(true, true, at(12.5));
+    assert!(entered.sent(|| Some(12), None));
     // Enter after a trailing backslash in pi, or on a menu, sends nothing,
     // whatever the CLI does next.
-    assert!(!entered.sent(|| Some(11)));
-    assert!(!entered.sent(|| None));
+    assert!(!entered.sent(|| Some(11), None));
+    assert!(!entered.sent(|| None, None));
+    assert!(!entered.sent(|| Some(11), Some(at(12.4))));
+    // A command the CLI runs itself makes no prompt, but is written down.
+    assert!(entered.sent(|| Some(11), Some(at(12.6))));
+    assert!(entered.sent(|| None, Some(at(13.))));
     // A second Enter on what was sent adds nothing to lose.
-    assert_eq!(entered.key(true, true, 20), entered);
-    assert_eq!(entered.key(false, true, 20), Input::Draft);
+    assert_eq!(entered.key(true, true, at(20.)), entered);
+    assert_eq!(entered.key(false, true, at(20.)), Input::Draft);
 }
 
 #[test]
@@ -131,7 +148,7 @@ fn reports_status_and_answers_queries_in_order() {
                     answers = Some(text.trim().to_string());
                 }
             }
-            Update::Copy { .. } => {}
+            Update::Copy { .. } | Update::PastePrimary => {}
             Update::Exited(_) => panic!("exited early"),
         }
     }
@@ -495,7 +512,7 @@ fn reaps_the_child_once_it_exits() {
             Update::Frame(frame) => {
                 pid = pid.or(row_text(&frame).trim().parse::<u32>().ok());
             }
-            Update::Status(_) | Update::Copy { .. } => {}
+            Update::Status(_) | Update::Copy { .. } | Update::PastePrimary => {}
             Update::Exited(success) => {
                 assert!(success, "sh exited with an error");
                 break;
@@ -831,4 +848,102 @@ fn shuts_down_while_input_is_stuck() {
     wait_reaped([pty.reaped.clone()]);
     assert!(pty.reaped.is_closed(), "the CLI wasn't reaped");
     assert!(start.elapsed() < SHUTDOWN_TIMEOUT, "{:?}", start.elapsed());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scrolls_the_alternate_screen_with_arrow_keys() {
+    // What the terminal sends comes back as input, made visible by `tr`.
+    let script = r"stty raw -echo
+            printf '\033[?1049hready\r\n'
+            head -c 9 | tr '\033' E; sleep 1";
+    let pty = Pty::spawn(
+        "sh",
+        &["-c".into(), script.into()],
+        &[],
+        Path::new("/"),
+        colors(),
+    )
+    .unwrap();
+    pty.tx.send(Msg::Resize(GRID)).unwrap();
+    wait_for_row(&pty, 0, "ready");
+    for lines in [-1, 2] {
+        pty.tx
+            .send(Msg::Scroll {
+                lines,
+                x: 5.,
+                y: 5.,
+            })
+            .unwrap();
+    }
+    wait_for_row(&pty, 1, "E[AE[BE[B");
+}
+
+#[test]
+fn copies_what_the_cli_puts_on_the_clipboard() {
+    // "hi" for the clipboard, then "there" for the primary selection.
+    let script = r"printf '\033]52;c;aGk=\007\033]52;p;dGhlcmU=\007'; sleep 1";
+    let pty = Pty::spawn(
+        "sh",
+        &["-c".into(), script.into()],
+        &[],
+        Path::new("/"),
+        colors(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut copies = Vec::new();
+    while copies.len() < 2 {
+        if let Update::Copy { text, primary } = next_update(&pty, deadline) {
+            copies.push((text, primary));
+        }
+    }
+    assert_eq!(copies, [("hi".into(), false), ("there".into(), true)]);
+}
+
+#[test]
+fn pastes_the_primary_selection_on_a_middle_click() {
+    let pty = Pty::spawn(
+        "sh",
+        &["-c".into(), "printf ready; sleep 2".into()],
+        &[],
+        Path::new("/"),
+        colors(),
+    )
+    .unwrap();
+    pty.tx.send(Msg::Resize(GRID)).unwrap();
+    wait_for_row(&pty, 0, "ready");
+    pty.tx
+        .send(pointer(
+            mouse::Action::Press,
+            Some(mouse::Button::Middle),
+            5.,
+            5.,
+        ))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(next_update(&pty, deadline), Update::PastePrimary) {}
+}
+
+#[test]
+fn keeps_where_a_hidden_cursor_is() {
+    let pty = Pty::spawn(
+        "sh",
+        &["-c".into(), r"printf 'ab\033[?25l'; sleep 1".into()],
+        &[],
+        Path::new("/"),
+        colors(),
+    )
+    .unwrap();
+    pty.tx.send(Msg::Resize(GRID)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Update::Frame(frame) = next_update(&pty, deadline)
+            && let Some(cursor) = &frame.cursor
+            && !cursor.visible
+        {
+            assert_eq!((cursor.col, cursor.row), (2, 0));
+            break;
+        }
+    }
 }

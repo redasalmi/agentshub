@@ -198,6 +198,9 @@ pub struct Lifecycle {
     /// reaped. Each is removed by its task, or by shutdown if the app quits
     /// first, so none is left once its chat is gone.
     removals: Vec<Removal>,
+    /// The chats asked for while their stopped CLI is reaped, which open once
+    /// it is, unless cancelled meanwhile.
+    reopening: HashSet<i64>,
     /// The chat the user last asked to show. Opening a chat reads its last
     /// session before starting its CLI, so a request can finish after a newer
     /// one; only the latest one may take the view.
@@ -251,12 +254,25 @@ impl Lifecycle {
         }
     }
 
+    /// Chat `id` was asked for while its stopped CLI is reaped (see
+    /// `reaping`), so it opens once it is.
+    pub fn reopen_once_reaped(&mut self, id: i64) {
+        self.reopening.insert(id);
+    }
+
+    /// Whether chat `id`, asked for while its stopped CLI was reaped, still
+    /// opens now that it is. Only the first caller is told so.
+    pub fn take_reopen(&mut self, id: i64) -> bool {
+        self.reopening.remove(&id)
+    }
+
     /// Keeps chat `id` from starting, and from taking the view, once its last
     /// session is read or its stopped CLI is reaped.
     pub fn cancel_opening(&mut self, id: i64) {
         if let Some(Phase::Opening { start }) = self.phases.get_mut(&id) {
             *start = false;
         }
+        self.reopening.remove(&id);
         if self.requested == Some(id) {
             self.requested = None;
         }
@@ -267,6 +283,18 @@ impl Lifecycle {
     pub fn close_all(&mut self) {
         self.closed_all += 1;
         self.requested = None;
+        self.reopening.clear();
+        for phase in self.phases.values_mut() {
+            if let Phase::Opening { start } = phase {
+                *start = false;
+            }
+        }
+    }
+
+    /// The window closed, so the chats being opened don't start unless
+    /// they're asked for again.
+    pub fn window_closed(&mut self) {
+        self.reopening.clear();
         for phase in self.phases.values_mut() {
             if let Phase::Opening { start } = phase {
                 *start = false;
@@ -1739,6 +1767,53 @@ mod view_tests {
     fn only_the_latest_request_takes_the_view_in_every_order_of_events() {
         let played = explore(&mut Vec::new(), &events(), 6);
         assert!(played > 100_000, "{played}");
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::Lifecycle;
+
+    #[test]
+    fn a_chat_opening_as_the_window_closes_starts_only_if_asked_again() {
+        let mut lifecycle = Lifecycle::default();
+        assert!(lifecycle.open(1));
+        lifecycle.window_closed();
+        assert!(!lifecycle.opened(1));
+
+        assert!(lifecycle.open(1));
+        lifecycle.window_closed();
+        assert!(!lifecycle.open(1));
+        assert!(lifecycle.opened(1));
+    }
+
+    #[test]
+    fn a_chat_asked_for_while_reaped_opens_unless_cancelled() {
+        let mut lifecycle = Lifecycle::default();
+        // Asking for another chat meanwhile doesn't cancel it.
+        lifecycle.reopen_once_reaped(1);
+        lifecycle.request(1);
+        lifecycle.request(2);
+        assert!(lifecycle.take_reopen(1));
+        assert!(!lifecycle.take_reopen(1));
+
+        // Archiving or deleting it cancels it, and only it.
+        lifecycle.reopen_once_reaped(1);
+        lifecycle.reopen_once_reaped(2);
+        lifecycle.cancel_opening(1);
+        assert!(!lifecycle.take_reopen(1));
+        assert!(lifecycle.take_reopen(2));
+
+        // Closing all the chats, or the window, cancels them all.
+        for cancel in [Lifecycle::close_all, Lifecycle::window_closed] {
+            lifecycle.reopen_once_reaped(1);
+            cancel(&mut lifecycle);
+            assert!(!lifecycle.take_reopen(1));
+        }
+
+        // Asked for again, it opens.
+        lifecycle.reopen_once_reaped(1);
+        assert!(lifecycle.take_reopen(1));
     }
 }
 

@@ -124,6 +124,10 @@ struct Tray {
     /// Whether the settings ask for the icon.
     enabled: bool,
     spawning: bool,
+    /// Starting the icon failed, which nothing but turning the setting off
+    /// and on again tries again: every settings change would, each saying
+    /// so.
+    failed: bool,
     events: smol::channel::Sender<Event>,
 }
 
@@ -138,6 +142,7 @@ pub fn init(hooks: Hooks, enabled: bool, cx: &mut App) {
         available: false,
         enabled,
         spawning: false,
+        failed: false,
         events,
     });
     // The runtime shuts the agents down when it's released, which this
@@ -190,12 +195,13 @@ pub fn sync(cx: &mut App, enabled: bool) {
     let tray = cx.global_mut::<Tray>();
     tray.enabled = enabled;
     if !enabled {
+        tray.failed = false;
         if let Some(handle) = tray.handle.take() {
             drop(handle.shutdown());
         }
         return;
     }
-    if tray.handle.is_some() || tray.spawning {
+    if tray.handle.is_some() || tray.spawning || tray.failed {
         return;
     }
     tray.spawning = true;
@@ -216,6 +222,7 @@ pub fn sync(cx: &mut App, enabled: bool) {
                 }
                 Ok(handle) => drop(handle.shutdown()),
                 Err(err) => {
+                    cx.global_mut::<Tray>().failed = true;
                     eprintln!("can't show the tray icon: {err}");
                     if let Some(window) = cx.windows().first() {
                         window

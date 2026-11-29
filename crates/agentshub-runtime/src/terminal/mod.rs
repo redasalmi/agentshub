@@ -11,7 +11,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use gpui_kit::{ClipboardItem, Context, EventEmitter, SharedString, Task};
@@ -20,15 +20,15 @@ use libghostty_vt::{
     fmt::Format,
     key, mouse, paste,
     render::{CellIterator, CursorVisualStyle, RenderState, RowIterator, RowSelection},
-    screen::CellWide,
+    screen::{CellWide, Screen},
     selection::{
         FormatOptions,
         gesture::{self, Gesture},
     },
     style::{RgbColor, Underline},
     terminal::{
-        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, Mode, Point,
-        PointCoordinate, PrimaryDeviceAttributes, ScrollViewport, Scrollbar,
+        ClipboardLocation, ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
+        Mode, Point, PointCoordinate, PrimaryDeviceAttributes, ScrollViewport, Scrollbar,
         SecondaryDeviceAttributes,
     },
 };
@@ -135,6 +135,9 @@ enum Update {
         primary: bool,
     },
     Exited(bool),
+    /// A middle click the CLI didn't take, which pastes the primary
+    /// selection.
+    PastePrimary,
 }
 
 pub struct Terminal {
@@ -159,16 +162,15 @@ pub enum Input {
     /// Keys that may have left a draft. Any key counts, since one that types
     /// nothing can still bring text back, as history and yank do.
     Draft,
-    /// A draft and then Enter while the CLI was at rest, at this many seconds
-    /// since the Unix epoch.
-    Entered(i64),
+    /// A draft and then Enter while the CLI was at rest, at this time.
+    Entered(SystemTime),
 }
 
 impl Input {
     /// Enter while the CLI works can queue the draft behind prompts queued
     /// before it, which reach the transcript after it, so the draft stays one
     /// until it's entered at rest, when nothing is queued.
-    fn key(self, enter: bool, at_rest: bool, now: i64) -> Self {
+    fn key(self, enter: bool, at_rest: bool, now: SystemTime) -> Self {
         match (self, enter) {
             (Input::Draft, true) if at_rest => Input::Entered(now),
             (input, true) => input,
@@ -180,15 +182,29 @@ impl Input {
     /// prompt was. Enter doesn't always send it, as after a trailing backslash
     /// in pi, and the CLI can start working without it, as pi does when it
     /// compacts; only the prompt reaching the transcript shows it was sent.
+    /// A command the CLI runs itself, as Claude's `/model`, makes no prompt,
+    /// but Claude writes a line for it, `command` the last time it did.
     /// shortcut: transcript times are in seconds, so a draft entered in the
     /// same second as the prompt before it counts as sent.
-    pub fn sent(self, last_prompt: impl FnOnce() -> Option<i64>) -> bool {
+    pub fn sent(
+        self,
+        last_prompt: impl FnOnce() -> Option<i64>,
+        command: Option<SystemTime>,
+    ) -> bool {
         match self {
             Input::Untouched => true,
             Input::Draft => false,
-            Input::Entered(at) => last_prompt().is_some_and(|prompt| prompt >= at),
+            Input::Entered(at) => {
+                command.is_some_and(|command| command > at)
+                    || last_prompt().is_some_and(|prompt| prompt >= unix_seconds(at))
+            }
         }
     }
+}
+
+/// `time` in whole seconds since the Unix epoch, as transcripts give times.
+fn unix_seconds(time: SystemTime) -> i64 {
+    jiff::Timestamp::try_from(time).map_or(0, |time| time.as_second())
 }
 
 pub struct Exited {
@@ -204,6 +220,11 @@ pub struct StatusChanged(pub Option<Status>);
 
 impl EventEmitter<StatusChanged> for Terminal {}
 
+/// The grid was given a new size.
+pub struct Resized(pub GridSize);
+
+impl EventEmitter<Resized> for Terminal {}
+
 impl Terminal {
     pub fn new(pty: Pty, cx: &mut Context<Self>) -> Self {
         let updates = pty.updates;
@@ -214,6 +235,7 @@ impl Terminal {
                 let mut statuses = Vec::new();
                 let mut copies = Vec::new();
                 let mut exited = None;
+                let mut paste_primary = false;
                 for update in
                     std::iter::once(update).chain(std::iter::from_fn(|| updates.try_recv().ok()))
                 {
@@ -222,6 +244,7 @@ impl Terminal {
                         Update::Status(status) => statuses.push(status),
                         Update::Copy { text, primary } => copies.push((text, primary)),
                         Update::Exited(success) => exited = Some(success),
+                        Update::PastePrimary => paste_primary = true,
                     }
                 }
                 let updated = this.update(cx, |this, cx| {
@@ -240,6 +263,12 @@ impl Terminal {
                         } else {
                             cx.write_to_clipboard(item);
                         }
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    if paste_primary
+                        && let Some(text) = cx.read_from_primary().and_then(|item| item.text())
+                    {
+                        this.paste(text);
                     }
                     if let Some(success) = exited
                         && !this.exited
@@ -277,11 +306,17 @@ impl Terminal {
         self.pid.clone()
     }
 
-    pub fn resize(&mut self, size: GridSize) {
+    pub fn resize(&mut self, size: GridSize, cx: &mut Context<Self>) {
         if self.size != Some(size) {
             self.size = Some(size);
             self.tx.send(Msg::Resize(size)).ok();
+            cx.emit(Resized(size));
         }
+    }
+
+    /// The size the grid was last given, if any.
+    pub fn size(&self) -> Option<GridSize> {
+        self.size
     }
 
     pub fn input(&self) -> Input {
@@ -291,8 +326,8 @@ impl Terminal {
     pub fn key(&self, input: KeyInput) {
         let enter = input.key == key::Key::Enter && input.mods.is_empty();
         let at_rest = matches!(self.status, Some(Status::Idle | Status::Done));
-        let now = jiff::Timestamp::now().as_second();
-        self.input.set(self.input.get().key(enter, at_rest, now));
+        self.input
+            .set(self.input.get().key(enter, at_rest, SystemTime::now()));
         self.tx.send(Msg::Key(input)).ok();
     }
 

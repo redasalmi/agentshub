@@ -20,7 +20,7 @@ These shortcuts work anywhere in the app, even while an agent has the keyboard, 
 | --- | --- |
 | Ctrl+Shift+O | Add a project |
 | Ctrl+Shift+N | Start an agent in the selected project |
-| F2 | Rename the chat |
+| F2 | Rename the chat (in the project shell, F2 goes to the program running there) |
 | Ctrl+Shift+A | Archive the chat |
 | Ctrl+Shift+I | Close the idle chats |
 | Ctrl+Shift+W | Close all the chats |

@@ -9,8 +9,9 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
@@ -38,7 +39,10 @@ const TITLE_CHARS: usize = 80;
 /// The version of what a read keeps. Raising it reads every transcript that
 /// still exists again from its start, so that a change to what is kept reaches
 /// the sessions read before it.
-pub const PARSER: i64 = 3;
+pub const PARSER: i64 = 4;
+
+/// How much of the end of a Claude transcript `last_command` looks through.
+const COMMAND_TAIL: u64 = 64 * 1024;
 
 /// How much of a tool's output is kept at each end.
 const OUTPUT_KEEP: usize = 2048;
@@ -301,6 +305,15 @@ impl Read {
                     });
                 }
             }
+            // A prompt typed while Claude works reaches it at the next tool
+            // boundary, written only as this.
+            Some("attachment")
+                if line["attachment"]["type"] == "queued_command"
+                    && (line["attachment"]["origin"]["kind"] == "human"
+                        || line["attachment"]["humanTurn"] == true) =>
+            {
+                items.extend(self.prompt(&line["attachment"]["prompt"], &INJECTED_PROMPTS));
+            }
             Some("system") if line["subtype"] == "compact_boundary" => {
                 items.push((Kind::Compaction, json!({})));
             }
@@ -520,6 +533,29 @@ impl Read {
     }
 }
 
+/// When Claude last ran a command itself, as `/model`, by the line it
+/// writes for one near the end of its transcript at `path`. Its bookkeeping
+/// lines, as a new title or mode, don't count.
+pub fn last_command(path: &Path) -> Option<SystemTime> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(COMMAND_TAIL)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    tail.split(|&byte| byte == b'\n').rev().find_map(|line| {
+        if !line.windows(13).any(|part| part == b"local_command") {
+            return None;
+        }
+        let line: Value = serde_json::from_slice(line).ok()?;
+        if line["type"] != "system" || line["subtype"] != "local_command" {
+            return None;
+        }
+        let at: jiff::Timestamp = line["timestamp"].as_str()?.parse().ok()?;
+        Some(at.into())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -677,6 +713,112 @@ mod tests {
         let items = shown(&db, session);
         assert_eq!(items.len(), 4);
         assert_eq!(items[3], (Kind::Tool, "Read -> [image]\ndone".into()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn queued(uuid: &str, parent: &str, prompt: &str, origin: &str) -> String {
+        json!({
+            "type": "attachment",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "timestamp": "2026-10-11T21:15:09.000Z",
+            "attachment": {
+                "type": "queued_command",
+                "prompt": prompt,
+                "commandMode": "prompt",
+                "origin": {"kind": origin},
+            },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn keeps_prompts_queued_by_the_user() {
+        let dir = temp_dir();
+        let path = dir.join("abc.jsonl");
+        append(
+            &path,
+            &[
+                claude("1", None, "user", &json!("fix the bug")),
+                claude(
+                    "2",
+                    Some("1"),
+                    "assistant",
+                    &json!([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]),
+                ),
+                claude(
+                    "3",
+                    Some("2"),
+                    "user",
+                    &json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]),
+                ),
+                queued("4", "3", "also check the tests", "human"),
+                queued("5", "4", "a subagent's report", "peer"),
+                queued(
+                    "6",
+                    "5",
+                    "<task-notification>done</task-notification>",
+                    "task-notification",
+                ),
+                claude(
+                    "7",
+                    Some("6"),
+                    "assistant",
+                    &json!([{"type": "text", "text": "On it"}]),
+                ),
+            ],
+        );
+        let (db, session) = session(Agent::Claude, &path);
+        assert_eq!(
+            shown(&db, session),
+            [
+                (Kind::User, "fix the bug".into()),
+                (Kind::Tool, "Bash -> ok".into()),
+                (Kind::User, "also check the tests".into()),
+                (Kind::Assistant, "On it".into()),
+            ]
+        );
+        assert_eq!(db.last_prompt(session).unwrap().1, Some(1_791_753_309));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_last_command_claude_ran_itself() {
+        let dir = temp_dir();
+        let path = dir.join("abc.jsonl");
+        let command = |uuid: &str, at: &str| {
+            json!({
+                "type": "system",
+                "subtype": "local_command",
+                "uuid": uuid,
+                "timestamp": at,
+                "content": "<command-name>/model</command-name>",
+            })
+            .to_string()
+        };
+        append(&path, &[claude("1", None, "user", &json!("fix the bug"))]);
+        assert_eq!(last_command(&path), None);
+        append(
+            &path,
+            &[
+                command("2", "2026-10-11T21:15:08.000Z"),
+                command("3", "2026-10-11T21:15:09.250Z"),
+                // Bookkeeping, and a reply that names the line, written later.
+                json!({"type": "ai-title", "aiTitle": "Fix the bug", "timestamp": "2026-10-11T21:16:00.000Z"}).to_string(),
+                json!({"type": "permission-mode", "permissionMode": "plan", "timestamp": "2026-10-11T21:16:00.000Z"}).to_string(),
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-10-11T21:16:00.000Z",
+                    "message": {"role": "assistant", "content": "a local_command line"},
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(
+            last_command(&path),
+            Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_791_753_309_250))
+        );
+        assert_eq!(last_command(&dir.join("gone.jsonl")), None);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task};
@@ -13,16 +13,17 @@ use agentshub_app::alerts::{self, Alert};
 use agentshub_app::catalog::Catalog;
 use agentshub_core::agent::Agent;
 use agentshub_core::format::{Turn, activity, duration};
-use agentshub_core::lifecycle::{Codex, Lifecycle, Reaped};
+use agentshub_core::lifecycle::{Codex, Lifecycle, Reaped, Request};
 use agentshub_core::reports;
 use agentshub_core::sessions;
 use agentshub_core::status::Status;
 use agentshub_core::store::{self, Change};
+use agentshub_core::transcript;
 use agentshub_core::worktree::{self, Worktree};
 
 use crate::manage::pick_idle;
 use crate::sessions::{Recording, import_chat};
-use crate::terminal::{self, Colors, Exited, Pty, StatusChanged, Terminal};
+use crate::terminal::{self, Colors, Exited, GridSize, Pty, Resized, StatusChanged, Terminal};
 use crate::{Runtime, RuntimeEvent};
 
 /// How often the time the shown chat's prompt has taken so far is brought up
@@ -64,7 +65,16 @@ pub struct ChatState<'a> {
     clippy::type_complexity,
     reason = "what was read is handed back as it was read"
 )]
-pub struct IdleCheck(Vec<(i64, String, Option<i64>, bool, Option<(bool, Option<i64>)>)>);
+pub struct IdleCheck(
+    Vec<(
+        i64,
+        String,
+        Option<i64>,
+        bool,
+        Option<SystemTime>,
+        Option<(bool, Option<i64>)>,
+    )>,
+);
 
 /// A chat's backend state: what its CLI is doing and which session it is in.
 pub(crate) struct ChatRuntime {
@@ -107,6 +117,7 @@ pub(crate) struct ChatTerminal {
     exited: bool,
     _exited: Subscription,
     _status: Subscription,
+    _resized: Subscription,
 }
 
 impl ChatRuntime {
@@ -181,11 +192,14 @@ pub(crate) fn plan_open(
 
 /// Whether a chat's CLI, at rest by `pick_idle`, can be stopped without
 /// losing anything else the user would miss: it holds no draft, and can
-/// resume its session. `kept` says whether its transcript exists, and
-/// `last_prompt` is its session's (see `Store::last_prompt`).
+/// resume its session. `kept` says whether its transcript exists,
+/// `command` is when the CLI last ran a command itself (see
+/// `transcript::last_command`), and `last_prompt` is its session's (see
+/// `Store::last_prompt`).
 fn loses_nothing(
     chat: &ChatRuntime,
     kept: bool,
+    command: Option<SystemTime>,
     last_prompt: &Option<(bool, Option<i64>)>,
     cx: &App,
 ) -> bool {
@@ -194,7 +208,7 @@ fn loses_nothing(
             .terminal
             .read(cx)
             .input()
-            .sent(|| last_prompt.and_then(|(_, at)| at))
+            .sent(|| last_prompt.and_then(|(_, at)| at), command)
     })
         // Without its transcript, a session with a prompt can't be resumed,
         // and the CLI holds the only copy of it. Claude deletes transcripts
@@ -277,10 +291,6 @@ impl Runtime {
 
     /// Shows a chat, starting its CLI unless it runs. An archived chat, or
     /// one in an archived project, is brought back first.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the states a chat can be in when opened, checked in order"
-    )]
     pub(crate) fn open_chat(&mut self, id: i64, cx: &mut Context<Self>) {
         let running = self.chats.iter().any(|chat| chat.id == id);
         let open = plan_open(&self.lifecycle, &self.catalog, running, id, None);
@@ -299,15 +309,21 @@ impl Runtime {
             return;
         }
         // A CLI that was stopped to free what it held opens again once it's
-        // gone, so the two never run in one session.
-        // A window that closed meanwhile doesn't open it.
-        let window_closes = self.window_closes;
+        // gone, so the two never run in one session, unless it is cancelled
+        // meanwhile (see `Lifecycle::cancel_opening`); a chat asked for since
+        // takes the view, and this one starts behind it.
         if let Some(reaped) = self.lifecycle.reaping(id) {
+            self.lifecycle.reopen_once_reaped(id);
             cx.spawn(async move |this, cx| {
                 reaped.recv().await.ok();
                 this.update(cx, |this, cx| {
-                    if this.window_closes == window_closes && this.lifecycle.is_requested(id) {
+                    if !this.lifecycle.take_reopen(id) {
+                        return;
+                    }
+                    if this.lifecycle.is_requested(id) {
                         this.open_chat(id, cx);
+                    } else {
+                        this.read_and_start(id, request, cx);
                     }
                 })
                 .ok();
@@ -315,6 +331,16 @@ impl Runtime {
             .detach();
             return;
         }
+        self.read_and_start(id, request, cx);
+    }
+
+    /// Reads chat `id`'s last session and starts its CLI on it, showing the
+    /// chat if it is still the one `request` asked for.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the states a chat can be in once its session is read, checked in order"
+    )]
+    fn read_and_start(&mut self, id: i64, request: Request, cx: &mut Context<Self>) {
         // Clicks that arrive while the session is read would start a second
         // CLI in the same chat. A read that was cancelled starts it after all.
         if !self.lifecycle.open(id) {
@@ -372,13 +398,7 @@ impl Runtime {
             }
             .await;
             this.update(cx, |this, cx| {
-                // The window closed meanwhile, so the chat isn't started, but
-                // it can be opened again.
-                if this.window_closes != window_closes {
-                    this.lifecycle.opened(id);
-                    return;
-                }
-                // The chats may have been closed meanwhile.
+                // The chats or the window may have been closed meanwhile.
                 if !this.lifecycle.opened(id) {
                     return;
                 }
@@ -491,6 +511,12 @@ impl Runtime {
                 let terminal = cx.new(|cx| Terminal::new(pty, cx));
                 // Hidden terminals don't need to build frames.
                 terminal.read(cx).set_visible(false);
+                if let Some(size) = self.chat_grid {
+                    terminal.update(cx, |terminal, cx| terminal.resize(size, cx));
+                }
+                let resized = cx.subscribe(&terminal, |this, _, &Resized(size): &Resized, cx| {
+                    this.chat_resized(size, cx)
+                });
                 let exited = cx.subscribe(
                     &terminal,
                     move |this, _, &Exited { success }: &Exited, cx| {
@@ -508,6 +534,7 @@ impl Runtime {
                     exited: false,
                     _exited: exited,
                     _status: status,
+                    _resized: resized,
                 })
             }
             Err(err) => {
@@ -662,6 +689,7 @@ impl Runtime {
         );
         chat.status = None;
         let session = chat.session;
+        alerts::withdraw(id, cx);
         cx.emit(RuntimeEvent::ChatExited(id));
         self.tick_turn(cx);
         self.read_last_session(id, session, cx);
@@ -688,6 +716,9 @@ impl Runtime {
         let reaped = chat
             .terminal
             .map(|terminal| terminal.terminal.read(cx).shutdown());
+        // What it said is about an agent that is gone, and a click would
+        // start it again.
+        alerts::withdraw(id, cx);
         cx.emit(RuntimeEvent::ChatEnded(id));
         if self.active == Some(id) {
             self.active = None;
@@ -706,26 +737,34 @@ impl Runtime {
             .iter()
             .map(|chat| {
                 let last_prompt = chat.session.map(|session| self.store.last_prompt(session));
-                let transcript = chat.transcript.clone();
                 (
                     chat.id,
+                    chat.agent,
                     chat.report.clone(),
                     chat.session,
-                    transcript,
+                    chat.transcript.clone(),
                     last_prompt,
                 )
             })
             .collect();
         async move {
             let mut found = Vec::new();
-            for (id, report, session, transcript, last_prompt) in asked {
+            for (id, agent, report, session, path, last_prompt) in asked {
                 let last_prompt = match last_prompt {
                     Some(last_prompt) => last_prompt.await.ok(),
                     None => Some((false, None)),
                 };
-                let kept =
-                    smol::unblock(move || transcript.is_some_and(|path| path.exists())).await;
-                found.push((id, report, session, kept, last_prompt));
+                let (kept, command) = smol::unblock(move || match path {
+                    Some(path) if path.exists() => {
+                        let command = (agent == Agent::Claude)
+                            .then(|| transcript::last_command(&path))
+                            .flatten();
+                        (true, command)
+                    }
+                    _ => (false, None),
+                })
+                .await;
+                found.push((id, report, session, kept, command, last_prompt));
             }
             IdleCheck(found)
         }
@@ -740,18 +779,18 @@ impl Runtime {
         let read: Vec<_> = check
             .0
             .into_iter()
-            .filter_map(|(id, report, session, kept, last_prompt)| {
+            .filter_map(|(id, report, session, kept, command, last_prompt)| {
                 let chat = self.chats.iter().find(|chat| {
                     chat.id == id && chat.report == report && chat.session == session
                 })?;
-                Some((chat, kept, last_prompt))
+                Some((chat, kept, command, last_prompt))
             })
             .collect();
         let states: Vec<_> = read.iter().map(|(chat, ..)| chat.state()).collect();
         let resting = pick_idle(&states);
         read.into_iter()
-            .filter(|(chat, kept, last_prompt)| {
-                resting.contains(&chat.id) && loses_nothing(chat, *kept, last_prompt, cx)
+            .filter(|(chat, kept, command, last_prompt)| {
+                resting.contains(&chat.id) && loses_nothing(chat, *kept, *command, last_prompt, cx)
             })
             .map(|(chat, ..)| chat.id)
             .collect()
@@ -852,6 +891,25 @@ impl Runtime {
             .ok();
         })
         .detach();
+    }
+
+    /// Gives the chats out of sight the width of the one whose terminal was
+    /// resized to `size`. Only the width: what a CLI prints is wrapped by it,
+    /// and each change redraws the CLI.
+    fn chat_resized(&mut self, size: GridSize, cx: &mut Context<Self>) {
+        self.chat_grid = Some(size);
+        for chat in &self.chats {
+            if let Some(terminal) = &chat.terminal {
+                terminal.terminal.update(cx, |terminal, cx| {
+                    let same_width = terminal.size().is_some_and(|each| {
+                        each.cols == size.cols && each.cell_width == size.cell_width
+                    });
+                    if !same_width {
+                        terminal.resize(size, cx);
+                    }
+                });
+            }
+        }
     }
 
     /// Shows chat `id`, which takes back what was said about it.

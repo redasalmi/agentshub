@@ -113,7 +113,7 @@ fn open_window(
                 runtime.update(cx, |runtime, cx| {
                     runtime.apply(Intent::SetHidden(false), cx)
                 });
-                workspace.update(cx, |workspace, cx| workspace.focus_chat(window, cx));
+                workspace.update(cx, |workspace, cx| workspace.reopened_in(window, cx));
                 workspace
             }
             Contents::New(build_layout) => {

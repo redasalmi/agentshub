@@ -1,12 +1,15 @@
 # Opens the Triage layout from the layout setting and drives it: starts a
 # chat in the second project from the dialog's Project field, filters the
 # list by project, opens chats by their card's number and from the search,
-# pins, archives and brings back a chat, restarts an agent that exited, then
-# relaunches.
+# pins, archives and brings back a chat, restarts an agent that exited,
+# closes it from its card once it exits again, picks a project in the
+# search, then relaunches.
 # Covers: the layout setting opens Triage, the dialog starts in the project
 # picked in it, filtering only changes what is listed, Alt numbers and the
 # search show and focus a chat, pinning and archiving with Undo, the error
-# notice and its Restart under Triage's header, and relaunching into Triage.
+# notice and its Restart under Triage's header, Close on an exited chat's
+# card, a project picked in the search listing its chats, and relaunching
+# into Triage.
 
 first="$AHV_WORK/first"
 second="$AHV_WORK/second"
@@ -117,6 +120,31 @@ restarted() { [ "$(cli_count "$agent")" -gt "$before" ]; }
 wait_until 15 "$agent to restart" restarted
 assert_eq "$(field resume "$(cli_started "$agent")")" "$(field session "$started")" "the session $agent resumed"
 shot restarted
+
+# An agent that exits again leaves its card open under Needs you, and its
+# menu closes it.
+started=$(cli_started "$agent")
+kill "$(field pid "$started")"
+wait_until 10 "$agent to exit again" exited
+key alt+1
+xdotool mousemove 170 160
+sleep 0.3
+xdotool click 3
+sleep 0.4
+shot exited-card-menu
+before=$(cli_count "$agent")
+click 216 260
+shot exited-closed
+assert_eq "$(cli_count "$agent")" "$before" "the CLIs started by closing the exited chat"
+
+# Picking a project in the search, with every project's chats listed,
+# lists that project's.
+key ctrl+shift+k
+type_text "first"
+key Down
+shot search-project
+key Return
+shot project-picked
 
 if grep -q panicked "$AHV_OUT/app.log"; then
 	fail "the app panicked"

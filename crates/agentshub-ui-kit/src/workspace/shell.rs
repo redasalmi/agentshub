@@ -87,7 +87,7 @@ impl Workspace {
     ) -> Entity<TerminalView> {
         self.shell_views
             .entry(cwd)
-            .or_insert_with(|| cx.new(|cx| TerminalView::new(terminal, cx)))
+            .or_insert_with(|| cx.new(|cx| TerminalView::shell(terminal, cx)))
             .clone()
     }
 

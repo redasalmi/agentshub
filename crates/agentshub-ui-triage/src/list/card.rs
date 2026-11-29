@@ -64,7 +64,8 @@ impl TriageList {
         let tone = Tone::of(running);
         let archived = chat.archived_at.is_some();
         let pinned = chat.pinned;
-        let open = tone != Tone::Saved;
+        // An agent that exited leaves its chat open until it's closed.
+        let open = tone != Tone::Saved || self.exited.contains(&id);
         let title = SharedString::from(chat.title.clone().unwrap_or_else(|| "New chat".into()));
         let current_title = SharedString::from(chat.title.clone().unwrap_or_default());
         let text_color = match tone {

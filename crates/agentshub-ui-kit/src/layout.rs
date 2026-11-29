@@ -35,6 +35,10 @@ pub trait LayoutView {
     /// Makes project `project` the selected one, telling the workspace with
     /// `NavEvent::Selected` if it wasn't.
     fn select_project(&self, project: i64, cx: &mut App);
+    /// Shows project `project`, which the user picked in the search box.
+    fn show_project(&self, project: i64, cx: &mut App) {
+        self.select_project(project, cx);
+    }
     /// Selects the `index`th project, counting from zero, as Ctrl and a
     /// number do.
     fn select_project_at(&self, index: usize, cx: &mut App);

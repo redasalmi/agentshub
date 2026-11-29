@@ -86,6 +86,15 @@ fi
 
 echo "start $agent pid=$$ session=$session resume=${resume:--} cwd=$PWD config=$config configvar=$configvar args=$*" >>"$log"
 trap 'echo "exit $agent pid=$$" >>"$log"' EXIT
+# Logs its terminal's width as it starts and each time it changes.
+cols=""
+size() {
+	local now
+	now=$(stty size 2>/dev/null | cut -d' ' -f2)
+	[ "$now" = "$cols" ] && return
+	cols=$now
+	echo "size $agent pid=$$ cols=$cols" >>"$log"
+}
 
 last=$(tail -1 "$transcript" 2>/dev/null | jq -r '.uuid // .id // empty' 2>/dev/null)
 # entry ROLE TEXT: a message, as each CLI writes it.
@@ -122,7 +131,13 @@ if [ -n "${AHV_SCREEN:-}" ] && [ -f "$AHV_SCREEN" ]; then
 	echo "screen $agent pid=$$" >>"$log"
 fi
 printf '> '
-while IFS= read -r line; do
+while :; do
+	size
+	IFS= read -r -t 0.3 line
+	status=$?
+	# Timed out, to look at the width again.
+	[ "$status" -gt 128 ] && continue
+	[ "$status" -eq 0 ] || break
 	echo "input $agent $line" >>"$log"
 	entry user "$line"
 	entry assistant "you said: $line"

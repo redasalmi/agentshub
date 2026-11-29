@@ -51,7 +51,22 @@ pub(super) fn run(
                 tertiary: Default::default(),
             })
         })?
-        .on_xtversion(|_| Some("agentshub"))?;
+        .on_xtversion(|_| Some("agentshub"))?
+        // OSC 52 and the like. A program can't read the clipboard back.
+        .on_clipboard_write({
+            let updates = updates.clone();
+            move |_, write| {
+                let primary = write.location() != ClipboardLocation::Standard;
+                let text = write
+                    .contents()
+                    .find(|content| content.mime.starts_with("text/plain"))
+                    .map(|content| content.data.to_owned());
+                if let Some(text) = text {
+                    updates.send_blocking(Update::Copy { text, primary }).ok();
+                }
+                Ok(())
+            }
+        })?;
 
     let mut statuses = status::Scanner::default();
     let mut render_state = RenderState::new()?;
@@ -174,6 +189,27 @@ pub(super) fn run(
                         input.reserve(ENCODE_SPARE);
                         mouse_encoder.encode_to_vec(&mouse_event, &mut input)?;
                     }
+                } else if terminal.active_screen()? == Screen::Alternate
+                    && terminal.mode(Mode::ALT_SCROLL)?
+                {
+                    // The alternate screen has no scrollback, so the wheel
+                    // moves through what the program shows, as arrow keys.
+                    key_event
+                        .set_action(key::Action::Press)
+                        .set_key(if lines < 0 {
+                            key::Key::ArrowUp
+                        } else {
+                            key::Key::ArrowDown
+                        })
+                        .set_mods(key::Mods::empty())
+                        .set_consumed_mods(key::Mods::empty())
+                        .set_unshifted_codepoint('\0')
+                        .set_utf8(None::<String>);
+                    key_encoder.set_options_from_terminal(&terminal);
+                    for _ in 0..lines.unsigned_abs() {
+                        input.reserve(ENCODE_SPARE);
+                        key_encoder.encode_to_vec(&key_event, &mut input)?;
+                    }
                 } else {
                     terminal.scroll_viewport(ScrollViewport::Delta(lines));
                     dirty = true;
@@ -248,6 +284,10 @@ pub(super) fn run(
                             input.reserve(ENCODE_SPARE);
                             mouse_encoder.encode_to_vec(&mouse_event, &mut input)?;
                         }
+                    } else if mouse_input.button == Some(mouse::Button::Middle)
+                        && mouse_input.action == mouse::Action::Press
+                    {
+                        updates.send_blocking(Update::PastePrimary).ok();
                     } else if (selecting.active
                         && (left || mouse_input.action == mouse::Action::Motion))
                         || (left && mouse_input.action == mouse::Action::Press)

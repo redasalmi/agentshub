@@ -68,6 +68,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-h", ToggleHistory, None),
         KeyBinding::new("ctrl-shift-e", OpenInEditor, None),
         KeyBinding::new("f2", RenameChat, None),
+        // Programs in the project shell use the function keys. Bound after
+        // the binding it overrides, which ties with it on depth.
+        KeyBinding::new("f2", NoAction, Some("Shell")),
         KeyBinding::new("ctrl-shift-o", AddProject, None),
         KeyBinding::new("ctrl-,", ToggleSettings, None),
         KeyBinding::new("ctrl-shift-w", CloseAllChats, None),

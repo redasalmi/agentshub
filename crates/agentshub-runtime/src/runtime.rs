@@ -17,7 +17,7 @@ use gpui_kit::{Context, EventEmitter, SharedString, Task};
 use crate::chats::ChatRuntime;
 use crate::sessions::Following;
 use crate::shells::Shell;
-use crate::terminal::Colors;
+use crate::terminal::{Colors, GridSize};
 use crate::{Intent, RuntimeEvent};
 
 /// What runs behind the window, and outlives it: the database, the projects
@@ -46,6 +46,10 @@ pub struct Runtime {
     pub(crate) colors: Colors,
     /// How many times the window closed (see `Intent::WindowClosed`).
     pub(crate) window_closes: u64,
+    /// The size a chat's terminal was last given. The chats out of sight
+    /// take its width, so their CLIs wrap what they print at the width it
+    /// will be read at.
+    pub(crate) chat_grid: Option<GridSize>,
     /// The worktrees being checked out for new chats. Each is taken by its
     /// chat once git is done, or by shutdown, so none is left without a chat
     /// to remove it.
@@ -97,6 +101,7 @@ impl Runtime {
             turn_tick: None,
             colors: Colors::default(),
             window_closes: 0,
+            chat_grid: None,
             checkouts: Vec::new(),
             installed: None,
             installed_lookup: None,
@@ -174,7 +179,10 @@ impl Runtime {
             }
             Intent::Suspend(id) => self.suspend(id, cx),
             Intent::SetFocused(focused) => self.set_focused(focused && !self.hidden, cx),
-            Intent::WindowClosed => self.window_closes += 1,
+            Intent::WindowClosed => {
+                self.window_closes += 1;
+                self.lifecycle.window_closed();
+            }
             Intent::NewChat {
                 project,
                 agent,

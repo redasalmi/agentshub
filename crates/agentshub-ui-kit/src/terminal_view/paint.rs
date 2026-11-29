@@ -142,10 +142,6 @@ fn sprite_char(text: &str) -> Option<char> {
         .filter(|ch| chars.next().is_none() && sprite::covers(*ch))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "paints everything a frame holds on the grid it sets up"
-)]
 pub(super) fn paint_frame(
     frame: &Frame,
     origin: Point<Pixels>,
@@ -189,12 +185,11 @@ pub(super) fn paint_frame(
         }
     }
 
+    let shown_cursor = frame.cursor.as_ref().filter(|cursor| cursor.visible);
     // An unfocused block cursor is drawn hollow.
-    let solid_cursor = frame
-        .cursor
-        .as_ref()
-        .filter(|cursor| focused && cursor.style == CursorVisualStyle::Block);
-    if let Some(cursor) = &frame.cursor {
+    let solid_cursor =
+        shown_cursor.filter(|cursor| focused && cursor.style == CursorVisualStyle::Block);
+    if let Some(cursor) = shown_cursor {
         let origin = cell_origin(cursor.col, cursor.row as usize);
         let cursor_color = color(cursor.color);
         let quad = match cursor.style {
