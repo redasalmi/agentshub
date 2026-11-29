@@ -39,6 +39,7 @@ mod pty;
 mod run;
 mod scope;
 mod selection;
+mod sync;
 
 pub use scope::{Scope, set as set_scope};
 pub(crate) use scope::{adopt, stop_all as stop_all_scopes, wait_stopped as wait_scopes_stopped};
@@ -48,6 +49,7 @@ use frame::{build_frame, set_colors};
 pub use pty::{Pty, wait_reaped};
 use run::run;
 use selection::{Selecting, encoder_size, selection_text, viewport_cell, whole_pixel_position};
+use sync::SyncEnds;
 
 #[cfg(test)]
 use agentshub_core::process::KILL_GRACE;
@@ -61,6 +63,11 @@ use agentshub_core::status::{self, Report, Status};
 /// right away so typing stays instant.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const SCROLLBACK_LINES: usize = 10_000;
+
+/// How long a CLI may hold its screen back with synchronized output (mode
+/// 2026) before it's drawn anyway, as in Ghostty, so one that never ends its
+/// update can't freeze the terminal.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How many updates may wait for the UI. Frames are dropped rather than queued
 /// past this: the next one carries everything they left out, and a stalled UI

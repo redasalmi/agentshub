@@ -109,6 +109,28 @@ wait_until 5 "the middle click to paste" test -f "$AHV_WORK/middle"
 assert_eq "$(cat "$AHV_WORK/middle")" "mid-pasted" "what the middle click pasted"
 shot pasted
 
+# An update a program holds the screen for (synchronized output) shows whole
+# once it ends, and one it never ends shows after a second. A shot can't
+# catch the hold itself, which the terminal's tests check.
+cat >"$AHV_WORK/sync.sh" <<EOF
+printf '\033[?2026h\033[2J\033[Hheld update, '
+touch $AHV_WORK/sync-held
+sleep 0.5
+printf 'drawn whole\033[?2026l\r\n'
+touch $AHV_WORK/sync-whole
+EOF
+type_text "sh $AHV_WORK/sync.sh"
+key Return
+wait_until 5 "the update to start" test -f "$AHV_WORK/sync-held"
+wait_until 5 "the update to end" test -f "$AHV_WORK/sync-whole"
+shot sync-whole
+type_text "printf '\\033[?2026hnever ended'; touch $AHV_WORK/sync-never; sleep 3"
+key Return
+wait_until 5 "the endless update to start" test -f "$AHV_WORK/sync-never"
+# Past the terminal's one second hold.
+sleep 1.5
+shot sync-never-shown
+
 # F2 still renames from the chat's terminal.
 click 700 200
 key F2

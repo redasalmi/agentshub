@@ -225,6 +225,129 @@ fn wait_for_row(pty: &Pty, row: usize, text: &str) -> Frame {
 }
 
 #[test]
+fn holds_frames_during_a_synchronized_update() {
+    let script = r"printf '\033[?2026hfirst'; sleep 0.3; printf ' second\033[?2026l'; sleep 2";
+    let pty = Pty::spawn(
+        "sh",
+        &["-c".into(), script.into()],
+        &[],
+        Path::new("/"),
+        colors(),
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Update::Frame(frame) = next_update(&pty, deadline) {
+            let text = row_text(&frame);
+            if text.contains("first second") {
+                break;
+            }
+            assert!(!text.contains("first"), "drawn half done: {text:?}");
+        }
+    }
+}
+
+#[test]
+fn draws_a_synchronized_update_that_never_ends() {
+    let pty = Pty::spawn(
+        "sh",
+        &["-c".into(), r"printf '\033[?2026hstuck'; sleep 5".into()],
+        &[],
+        Path::new("/"),
+        colors(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    wait_for_row(&pty, 0, "stuck");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn finds_an_update_end_split_across_chunks() {
+    let mut ends = SyncEnds::default();
+    assert_eq!(ends.last(b"a\x1b[?20"), None);
+    assert_eq!(ends.last(b"26lb\x1b[?2026l\x1b[?2026h"), Some(12));
+    assert_eq!(ends.last(b"\x1b\x1b[?2026lc"), Some(9));
+}
+
+#[test]
+fn draws_an_update_that_ends_where_the_next_one_starts() {
+    let script =
+        r"printf '\033[?2026hA\033[?2026l\033[?2026hB'; sleep 0.5; printf 'C\033[?2026l'; sleep 2";
+    let pty = Pty::spawn(
+        "sh",
+        &["-c".into(), script.into()],
+        &[],
+        Path::new("/"),
+        colors(),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    let mut drew_a = false;
+    loop {
+        if let Update::Frame(frame) = next_update(&pty, deadline) {
+            let text = row_text(&frame);
+            assert!(
+                !text.contains('B') || text.contains("ABC"),
+                "drawn half done: {text:?}"
+            );
+            if text.trim_end() == "A" {
+                assert!(started.elapsed() < Duration::from_millis(400));
+                drew_a = true;
+            }
+            if text.contains("ABC") {
+                break;
+            }
+        }
+    }
+    assert!(drew_a, "the first update was never drawn");
+}
+
+#[test]
+fn keeps_drawing_updates_that_each_end_where_the_next_starts() {
+    // Each chunk ends one update and starts the next, for longer than a held
+    // update may last.
+    let script = r"printf '\033[?2026h\r\033[K00-'
+        i=1; while [ $i -le 15 ]; do
+            sleep 0.1; printf 'x\033[?2026l\033[?2026h\r\033[K%02d-' $i; i=$((i+1))
+        done
+        printf 'x\033[?2026l'; sleep 2";
+    let pty = Pty::spawn(
+        "sh",
+        &["-c".into(), script.into()],
+        &[],
+        Path::new("/"),
+        colors(),
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = Instant::now();
+    loop {
+        if let Update::Frame(frame) = next_update(&pty, deadline) {
+            let text = row_text(&frame);
+            let text = text.trim_end();
+            assert!(
+                text.is_empty() || text.ends_with('x'),
+                "drawn half done: {text:?}"
+            );
+            assert!(
+                last.elapsed() < Duration::from_millis(500),
+                "no frame for {:?}",
+                last.elapsed()
+            );
+            last = Instant::now();
+            if text == "15-x" {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
 fn selects_dragged_text_and_copies_it() {
     let pty = Pty::spawn(
         "sh",

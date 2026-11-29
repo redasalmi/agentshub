@@ -93,8 +93,10 @@ Triage.
 checks the chat out of sight takes the shown one's width (the fake CLI logs
 its width); in the project shell, checks F2 reaches the program, OSC 52
 puts text on the clipboard (pasted back with Ctrl+Shift+V), the wheel sends
-arrow keys on the alternate screen, and a middle click pastes the primary
-selection; then checks F2 still renames from the chat's terminal.
+arrow keys on the alternate screen, a middle click pastes the primary
+selection, and an update drawn with synchronized output shows whole once it
+ends, or after a second if it never does; then checks F2 still renames from
+the chat's terminal.
 
 `scenarios/layout.sh`: with a Claude chat running in Classic, picks Triage in
 the settings and chooses Later, checks the saved layout, that the window is

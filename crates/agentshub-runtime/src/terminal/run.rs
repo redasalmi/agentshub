@@ -69,6 +69,7 @@ pub(super) fn run(
         })?;
 
     let mut statuses = status::Scanner::default();
+    let mut sync_ends = SyncEnds::default();
     let mut render_state = RenderState::new()?;
     let mut rows = RowIterator::new()?;
     let mut cells = CellIterator::new()?;
@@ -87,13 +88,21 @@ pub(super) fn run(
     let mut dirty = false;
     let mut visible = true;
     let mut exiting = None;
+    // When the CLI started the update it holds the screen for, if it does.
+    let mut held_since: Option<Instant> = None;
+    // The screen as the last update the CLI finished left it, while the next
+    // one is held.
+    let mut finished: Option<Frame> = None;
     let mut last_frame = Instant::now()
         .checked_sub(FRAME_INTERVAL)
         .unwrap_or_else(Instant::now);
 
     loop {
         let timeout = [
-            (dirty && visible).then(|| FRAME_INTERVAL.saturating_sub(last_frame.elapsed())),
+            (dirty && visible).then(|| match held_since {
+                Some(since) if finished.is_none() => SYNC_TIMEOUT.saturating_sub(since.elapsed()),
+                _ => FRAME_INTERVAL.saturating_sub(last_frame.elapsed()),
+            }),
             selecting
                 .next_tick
                 .map(|tick| tick.saturating_duration_since(Instant::now())),
@@ -116,23 +125,37 @@ pub(super) fn run(
 
         match msg {
             Some(Msg::Output(bytes)) => {
-                // Queries are answered in the order they came: CLIs follow the
-                // status query with a device attributes query, and take that
-                // answer coming first to mean reports aren't read.
-                let mut written = 0;
-                statuses.scan(&bytes, |report, end| match report {
-                    Report::Query => {
-                        terminal.vt_write(&bytes[written..end]);
-                        written = end;
-                        input.append(&mut replies.borrow_mut());
-                        input.extend_from_slice(status::QUERY_REPLY);
+                // A chunk can end one update and start the next, which
+                // leaves the screen between them unseen by the check below.
+                let end = sync_ends.last(&bytes).filter(|&end| end < bytes.len());
+                let (done, rest) = bytes.split_at(end.unwrap_or(bytes.len()));
+                parse(
+                    &mut terminal,
+                    &mut statuses,
+                    &replies,
+                    &mut input,
+                    &updates,
+                    done,
+                );
+                if end.is_some() {
+                    held_since = None;
+                    if visible && !terminal.mode(Mode::SYNC_OUTPUT).unwrap_or(false) {
+                        finished = Some(build_frame(
+                            &mut render_state,
+                            &mut rows,
+                            &mut cells,
+                            &terminal,
+                        )?);
                     }
-                    Report::Status(status) => {
-                        updates.send_blocking(Update::Status(status)).ok();
-                    }
-                });
-                terminal.vt_write(&bytes[written..]);
-                input.append(&mut replies.borrow_mut());
+                }
+                parse(
+                    &mut terminal,
+                    &mut statuses,
+                    &replies,
+                    &mut input,
+                    &updates,
+                    rest,
+                );
                 dirty = true;
             }
             Some(Msg::Key(key_input)) => {
@@ -394,22 +417,81 @@ pub(super) fn run(
                 dirty = false;
                 last_frame = Instant::now();
             }
+            finished = None;
             updates.send_blocking(Update::Exited(success)).ok();
         }
 
+        // A frame of an update the CLI hasn't finished drawing would show it
+        // torn.
+        let held = terminal.mode(Mode::SYNC_OUTPUT).unwrap_or(false);
+        held_since = held.then(|| held_since.unwrap_or_else(Instant::now));
+        if held_since.is_some_and(|since| since.elapsed() >= SYNC_TIMEOUT) {
+            terminal.set_mode(Mode::SYNC_OUTPUT, false).ok();
+            held_since = None;
+        }
+        if held_since.is_none() {
+            finished = None;
+        }
+
         if dirty && visible && last_frame.elapsed() >= FRAME_INTERVAL {
-            let frame = build_frame(&mut render_state, &mut rows, &mut cells, &terminal)?;
-            match updates.try_send(Update::Frame(frame)) {
-                Ok(()) => {
-                    dirty = false;
-                    last_frame = Instant::now();
+            let frame = if held_since.is_none() {
+                Some(build_frame(
+                    &mut render_state,
+                    &mut rows,
+                    &mut cells,
+                    &terminal,
+                )?)
+            } else {
+                finished.take()
+            };
+            if let Some(frame) = frame {
+                match updates.try_send(Update::Frame(frame)) {
+                    Ok(()) => {
+                        // What the held update draws is still to come.
+                        dirty = held_since.is_some();
+                        last_frame = Instant::now();
+                    }
+                    // The UI is behind; the frame is built again next time round.
+                    Err(smol::channel::TrySendError::Full(update)) => {
+                        if let Update::Frame(frame) = update
+                            && held_since.is_some()
+                        {
+                            finished = Some(frame);
+                        }
+                        last_frame = Instant::now();
+                    }
+                    Err(smol::channel::TrySendError::Closed(_)) => break,
                 }
-                // The UI is behind; the frame is built again next time round.
-                Err(smol::channel::TrySendError::Full(_)) => last_frame = Instant::now(),
-                Err(smol::channel::TrySendError::Closed(_)) => break,
             }
         }
     }
 
     Ok(())
+}
+
+/// Parses `bytes`, answering the queries in them in the order they came:
+/// CLIs follow the status query with a device attributes query, and take that
+/// answer coming first to mean reports aren't read.
+fn parse(
+    terminal: &mut VtTerminal<'_, '_>,
+    statuses: &mut status::Scanner,
+    replies: &RefCell<Vec<u8>>,
+    input: &mut Vec<u8>,
+    updates: &smol::channel::Sender<Update>,
+    bytes: &[u8],
+) {
+    let mut written = 0;
+    statuses.scan(bytes, |report, end| match report {
+        Report::Query => {
+            terminal.vt_write(&bytes[written..end]);
+            written = end;
+            input.append(&mut replies.borrow_mut());
+            input.extend_from_slice(status::QUERY_REPLY);
+        }
+        Report::Status(status) => {
+            updates.send_blocking(Update::Status(status)).ok();
+        }
+    });
+    terminal.vt_write(&bytes[written..]);
+    input.append(&mut replies.borrow_mut());
 }
